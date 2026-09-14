@@ -364,6 +364,11 @@ table, and only no symbol with the given name is found does it
 need to allocate memory for a new one, and put it into the right
 list.
 
+As a special case, a symbol with an empty string as its name will
+not be inserted into the hash table. These kind of symbols are
+useful when you need a guaranteed unique and fresh symbol object,
+maybe when expanding macros.
+
 @=
 (struct c/exp-symbol
   (:base c/exp-base)
@@ -386,8 +391,9 @@ list.
   (set (c/x-sym-type sym) 0)
   (set (c/x-sym-def sym) 0)
   (c/strcpy (c/x-sym-chars sym) chars)
-  (set (c/x-sym-next sym) (u64 (c/s-symtab state) h))
-  (set (u64 (c/s-symtab state) h) sym)
+  (if ((u8 chars)
+       (set (c/x-sym-next sym) (u64 (c/s-symtab state) h))
+       (set (u64 (c/s-symtab state) h) sym)))
   (label done)
   sym)
 @
@@ -1339,6 +1345,26 @@ s-book-insns
 
 (fun (c/emit-jmp)
   (c/emit-insn (op "E9") (imm-size 4)))
+
+(fun (c/emit-cmp a b)
+  (c/emit-insn (w 1) (op "39") (mod 3) (a b) (b a)))
+
+(fun (c/emit-test r)
+  (var ptr (c/emit-insn (w 1) (op "83") (mod 3) (a 7) (b r) (imm-size 1)))
+  (set (u8 ptr) 0))
+ 
+(fun (c/emit-branch-e)
+  (c/emit-insn (op-pfx "0F") (op "84") (imm-size 4)))
+
+(fun (c/emit-branch-ne)
+  (c/emit-insn (op-pfx "0F") (op "85") (imm-size 4)))
+
+(fun (c/emit-branch-l)
+  (c/emit-insn (op-pfx "0F") (op "8C") (imm-size 4)))
+
+(fun (c/emit-branch-ge)
+  (c/emit-insn (op-pfx "0F") (op "8D") (imm-size 4)))
+
 @
 
 @* Allocating registers (and slots)
@@ -1735,7 +1761,8 @@ fixups
   st-prim-reg
   st-prim-set
   st-prim-label
-  st-prim-goto)
+  st-prim-goto
+  st-prim-branch)
 
 (struct c/prim-accum-struct
   pa-accum-const
@@ -1880,10 +1907,43 @@ fixups
        (c/error "not a label")))
   (set (u32 ptr) (- (c/x-sym-def sym) ptr 4)))
 
-(fun (c/comp-goto value sym)
+@
+
+The [code :goto] primitive does all control flow, including conditionals.
+it's [code cond] parameter is compiled in a special context so
+that for example [code (:goto label (> x y) 1)] will directly
+emit a [emph brang-if-greater-than] instruction. The [code sense]
+parameter can be used to invert the test. For example, [code
+(:goto label (> x y) 0)] will emit a [emph branch-if-less-than-or-equal]
+instruction.
+
+There are also special [code :goto] macros: If the [code cond]
+expression is such a macro, the expansion function of the macro
+will receive (and replace) the whole [code :goto] expression,
+not just the condition. That's how [code and] etc are implemented.
+
+@=
+(fun (c/comp-goto value sym cond sense comp-exp)
   (set (c/v-kind value) c/vk-void)
-  (var ptr (c/emit-jmp))
-  (c/add-fixup c/fixup-goto ptr sym))
+  (var ptr 0)
+  (if ((and (== (c/x-kind cond) c/x-kind-pair)
+            (== (c/x-kind (c/x-first cond)) c/x-kind-symbol)
+            (== (c/x-sym-type (c/x-first cond)) c/st-prim-branch))
+       (set ptr ((c/x-sym-def (c/x-first cond)) (c/x-rest cond) sense comp-exp)))
+      (else
+       (mem cond-value c/value)
+       (comp-exp cond-value cond)
+       (if ((== (c/v-kind cond-value) c/vk-immediate)
+            (if ((or (and sense (c/v-val cond-value))
+                     (and (not sense) (not (c/v-val cond-value))))
+                 (set ptr (c/emit-jmp)))))
+           (else
+            (var cond-reg (c/value-to-reg cond-value 0))
+            (c/emit-test cond-reg)
+            (set ptr (if (sense (c/emit-branch-ne)) (else (c/emit-branch-e))))))
+       (c/value-drop cond-value)))
+  (if (ptr
+       (c/add-fixup c/fixup-goto ptr sym))))
 
 (fun (c/comp-expr value exp)
   (var state (c/state))
@@ -1902,7 +1962,8 @@ fixups
            (else
             (c/error "%s undefined" (c/x-sym-chars exp)))))
       ((== k c/x-kind-pair)
-       (set (c/comp-pos state) (c/x-pos exp))
+       (if ((>= (c/x-pos exp) 0)
+            (set (c/comp-pos state) (c/x-pos exp))))
        (var op (c/x-first exp))
        (if ((== (c/x-kind op) c/x-kind-symbol)
             (if ((== (c/x-sym-type op) c/st-prim-begin)
@@ -1918,7 +1979,7 @@ fixups
                 ((== (c/x-sym-type op) c/st-prim-label)
                  (c/comp-label value (c/x-first (c/x-rest exp))))
                 ((== (c/x-sym-type op) c/st-prim-goto)
-                 (c/comp-goto value (c/x-first (c/x-rest exp))))
+                 (c/comp-goto value (c/x-first (c/x-rest exp)) (c/x-first (c/x-rest (c/x-rest exp))) 1 c/comp-expr))
                 (else
                  (c/comp-fun-call value exp c/comp-expr))))
            (else
@@ -1961,24 +2022,30 @@ fixups
    c/plus-accum-imm
    c/plus-accum-reg))
 
-(fun (c/minus-accum-const a b)
-  (- a b))
-
-(fun (c/minus-accum-imm dst imm)
-  (log/msg "(sub r%d %d)\n" dst imm))
-
-(fun (c/minus-accum-reg dst src)
-  (log/msg "(sub r%d r%d)\n" dst src))
-
-(data c/minus-accum
-  (4
-   c/minus-accum-const
-   c/minus-accum-imm
-   c/minus-accum-reg))
-
 @= <register primitives>
 (c/define-symbol ":plus" c/st-prim-accum c/plus-accum)
-(c/define-symbol ":minus" c/st-prim-accum c/minus-accum)
+
+@* Branch primitives
+
+@=
+(fun (c/branch-less-than exp sense comp-expr)
+  (mem a-value c/value)
+  (mem b-value c/value)
+  (comp-expr a-value (c/x-first exp))
+  (comp-expr b-value (c/x-first (c/x-rest exp)))
+  (var a-reg (c/value-to-reg a-value 0))
+  (var b-reg (c/value-to-reg b-value 1))
+  (c/value-drop a-value)
+  (c/value-drop b-value)
+  (c/emit-cmp a-reg b-reg)
+  (if (sense
+       (c/emit-branch-l))
+      (else
+       (c/emit-branch-ge))))       
+@
+
+@= <register primitives>
+(c/define-symbol ":less-than" c/st-prim-branch c/branch-less-than)
 
 @* Compiling functions
 
@@ -2020,7 +2087,8 @@ fixups
   (var k (c/x-kind exp))
   (var x)
   (if ((== k c/x-kind-pair)
-       (set (c/comp-pos state) (c/x-pos exp))
+       (if ((>= (c/x-pos exp) 0)
+            (set (c/comp-pos state) (c/x-pos exp))))
        (var op (c/x-first exp))
        (if ((== (c/x-kind op) c/x-kind-symbol)
             (if ((== (c/x-sym-type op) c/st-prim-begin)

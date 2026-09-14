@@ -176,6 +176,12 @@ And now for the big list of operation codes.
             (set ptr (+ ptr 4))
             (if ((== op 4)
                  (set memn "je  "))
+                ((== op 5)
+                 (set memn "jne "))                
+                ((== op 12)
+                 (set memn "jl  "))                
+                ((== op 13)
+                 (set memn "jge "))                
                 (else
                  (set memn "j?  ")))
             (log/msg "(%s %x)  ; pc+%d\n" memn (+ ptr imm) imm))
